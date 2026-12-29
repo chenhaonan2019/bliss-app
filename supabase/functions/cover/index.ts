@@ -490,6 +490,18 @@ export function etaText(o: Json) {
   return "";
 }
 
+// The owner's own (home) orders use the same store accounts and must stay out of the app.
+// owner/private {addrs, nos} is set by the owner in the app; owner/private_seen {nos} is what we learned from emails that
+// show a private address, because later emails (delivered, substitutions…) only show the order number.
+const addrKey = (x: unknown) => " " + String(x || "").toLowerCase().replace(/&zwnj;/g, " ").replace(/[^a-z0-9]+/g, " ").replace(/\bstreet\b/g, "st").replace(/\bavenue\b/g, "ave").trim();
+export function isPrivate(p: Json, m: Json, addrs: string[], nos: Set<string>) {
+  const no = String(p.orderNo || "").replace(/[^0-9]/g, ""); if (no && nos.has(no)) return true;
+  const keys = addrs.map(addrKey).filter((k) => k.length >= 7);
+  // Walmart emails only ever show the delivery address; other stores may also print a billing address, so use the delivery one
+  const at = addrKey(p.address) + (p.vendor === "Walmart" ? " |" + addrKey(m.text) : "");
+  return keys.some((k) => at.includes(k));
+}
+
 // Apply one parsed email to the orders list. Returns {id, data, isNew, event} or null. Pure (no I/O) so it can be tested.
 export function applyMail(orders: { id: string; data: Json }[], p: Json, m: Json, locs: Json[], now = new Date()) {
   if (["otp", "other", "return"].includes(p.stage) || p.vendor === "Other") return null;
@@ -826,8 +838,18 @@ export async function onMail(org: string, msgs: Json[]) {
     out.push({ cleanup: { deleted: del.length, fixed: fix.length } });
   }
   fresh.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const priv = (await docOf(org, "owner/private")) || {}; const privSeen: string[] = ((await docOf(org, "owner/private_seen")) || {}).nos || [];
+  const dig = (x: unknown) => String(x || "").replace(/[^0-9]/g, ""); const privNos = new Set<string>([...(priv.nos || []), ...privSeen].map(dig)); let privNew = false;
   for (const m of fresh) {
     m.text = m.text || htmlToText(m.html || ""); const p = await parseMail(m);
+    if (isPrivate(p, m, priv.addrs || [], privNos)) {
+      seen.add(String(m.id)); const no = dig(p.orderNo); if (no && !privNos.has(no)) { privNos.add(no); privSeen.push(no); privNew = true; }
+      // already in the app from an earlier email: take it out (never one a person added items or photos to)
+      for (const o of orders.filter((o) => no && dig(o.data.track?.no || o.data.ref) === no && o.data.src === "email" && !(o.data.lines || []).length && !(o.data.screenshots || []).length && !(o.data.recvPhotos || []).length)) {
+        await q(`docs?org_id=eq.${org}&path=eq.${encodeURIComponent("orders/" + o.id)}`, { method: "DELETE" }); orders = orders.filter((x) => x.id !== o.id);
+      }
+      out.push({ id: m.id, private: true }); continue;
+    }
     const r = applyMail(orders, p, m, ctx.locs);
     out.push({ id: m.id, subject: String(m.subject || "").slice(0, 80), stage: p.stage, no: p.orderNo, by: p.by, order: r?.id || null });
     seen.add(String(m.id));
@@ -845,6 +867,7 @@ export async function onMail(org: string, msgs: Json[]) {
     // Walmart's "delivered" email can also list items that were unavailable: alert for those too
     if (recent && r.newCanceled?.length && !p.self && r.event !== "canceled") await outOfStock();
   }
+  if (privNew) await q("docs", { method: "POST", headers: { Prefer: "resolution=merge-duplicates" }, body: JSON.stringify({ org_id: org, path: "owner/private_seen", coll: "owner", doc_id: "private_seen", data: { nos: privSeen.slice(-200) } }) });
   const ids = [...seen].slice(-600);
   await q("docs", { method: "POST", headers: { Prefer: "resolution=merge-duplicates" }, body: JSON.stringify({ org_id: org, path: "owner/mail_seen", coll: "owner", doc_id: "mail_seen", data: { ids, at: new Date().toISOString(), last: [...out, ...(seenDoc.last || [])].slice(0, 40) } }) });
   out.push(...await deliveryReminders(org, ctx, orders));
