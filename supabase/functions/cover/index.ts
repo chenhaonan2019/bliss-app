@@ -400,7 +400,7 @@ export function ruleParse(m: Json) {
     : /on the way soon|passcode/i.test(s) ? "otp" : "other";
   const eta = (s.match(/arrive by (\d{1,2}):(\d\d)\s*([ap])m/i) || []);
   const etaHm = eta.length ? `${String((+eta[1] % 12) + (/p/i.test(eta[3]) ? 12 : 0)).padStart(2, "0")}:${eta[2]}` : null;
-  return { vendor, orderNo: no, stage, eta: etaHm, address: null, windowDate: null, windowStart: null, windowEnd: null, itemCount: null, items: [], canceledItems: stage === "return" ? [] : unavailableItems(t), total: null, driver: null, note: "" };
+  return { vendor, orderNo: no, stage, eta: etaHm, address: null, windowDate: null, windowStart: null, windowEnd: null, itemCount: null, items: [], canceledItems: stage === "return" ? [] : unavailableItems(t), off: stage === "return" ? [] : offItems(t), total: null, driver: null, note: "" };
 }
 export const RETURN_SUBJ = /\breturns?\b|\brefund/i;
 // Walmart lists out-of-stock items under a "4 items unavailable" heading, each name followed by a price line and "Qty: 4".
@@ -420,6 +420,23 @@ export function unavailableItems(text: string) {
     }
   }
   return [...new Set(out)].slice(0, 20);
+}
+// The same items with exact numbers, so the app can lower the count to receive: [{name, qty that won't come}].
+// Read only from the email's own list (Walmart "3 items unavailable", BJ's "Canceled (6 items)": name … "Qty: 2"), never guessed.
+// Walmart substitutions ("This item was unavailable … Replaced with") still arrive, so they are not in here.
+export function offItems(text: string) {
+  const L = String(text || "").replace(/&zwnj;/g, " ").split("\n").map((x) => x.replace(/[|#*]/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
+  const by = new Map<string, { name: string; qty: number }>(); let on = false, name = "";
+  for (const x of L) {
+    if (/^\d+ (?:items? (?:is |are )?unavailable|unavailable items?)$/i.test(x) || /^canceled \(\d+ items?\)$/i.test(x)) { on = true; name = ""; continue; }
+    if (!on) continue;
+    if (/^(payment method|summary|subtotal|have questions|shopped as ordered|replaced with|\d+ items? (?:substituted|delivered|shipped|arriv))/i.test(x)) { on = false; continue; }
+    const q = x.match(/^qty:?\s*(\d+(?:\.\d+)?)$/i);
+    if (q) { if (name && +q[1] > 0) { const k = name.toLowerCase(); by.set(k, { name: name.slice(0, 140), qty: (by.get(k)?.qty || 0) + +q[1] }); } name = ""; continue; }
+    if (/^\$|^item: ?\d|^view order|^delivery from store|^someone needs|^we.re sorry|from savings$/i.test(x) || x.length < 4) continue;
+    name = x;
+  }
+  return [...by.values()].slice(0, 40);
 }
 async function claudeParse(m: Json) {
   const key = env("ANTHROPIC_API_KEY"); if (!key) return null;
@@ -445,13 +462,16 @@ ${String(m.text || "").slice(0, 7000)}`;
 }
 export async function parseMail(m: Json, ai = claudeParse) {
   const base: Json = ruleParse(m); base.self = /successfully canceled|cancellation request/i.test(String(m.subject || "") + String(m.text || "").slice(0, 300));
-  const c = await ai(m); if (!c) return { ...base, by: "rules" };
+  const c = await ai(m);
+  if (!base.canceledItems.length) base.canceledItems = base.off.map((x: Json) => `${x.name.slice(0, 52)}${x.qty !== 1 ? ` ×${x.qty}` : ""}`);
+  if (!c) return { ...base, by: "rules" };
   const out: Json = { ...base, ...Object.fromEntries(Object.entries(c).filter(([, v]) => v !== null && v !== undefined && v !== "")) };
   if (base.stage !== "other" && base.stage !== out.stage && !["canceled", "items_canceled"].includes(out.stage) && ["delivered", "out_for_delivery", "picked_up"].includes(base.stage)) out.stage = base.stage; // subject lines are unambiguous
   if (base.stage === "return") { out.stage = "return"; out.canceledItems = []; } // subject says return / refund: Claude can't turn it into an order
   else if (out.stage === "return") out.stage = "other";
   if (base.stage === "items_canceled" && !["canceled", "items_canceled"].includes(out.stage) && !["delivered", "out_for_delivery", "picked_up"].includes(out.stage)) out.stage = "items_canceled";
   if (!(out.canceledItems || []).length && base.canceledItems.length) out.canceledItems = base.canceledItems;
+  out.off = base.off; // exact numbers always come from the email's list, not from Claude
   if (base.orderNo && !out.orderNo) out.orderNo = base.orderNo;
   out.orderNo = out.orderNo ? String(out.orderNo).replace(/^#/, "").trim() : null; out.by = "claude"; out.self = base.self; return out;
 }
@@ -515,6 +535,13 @@ export function applyMail(orders: { id: string; data: Json }[], p: Json, m: Json
   if (p.total != null && isFinite(+p.total)) t.total = +p.total;
   if (p.signature) t.signature = true;
   if (p.editUntil) t.editUntil = String(p.editUntil).slice(0, 40);
+  // items that won't come (unavailable, or canceled by the owner), with numbers: the app lowers the count to receive.
+  // A later email can repeat the same item, so keep the largest number instead of adding them up.
+  if ((p.off || []).length || (p.canceledItems || []).length) {
+    const off: Json[] = [...(t.off || [])];
+    for (const u of (p.off || []) as Json[]) { const i = off.findIndex((x) => String(x.name).toLowerCase() === u.name.toLowerCase()); if (i < 0) off.push(u); else off[i] = { ...off[i], qty: Math.max(+off[i].qty || 0, u.qty) }; }
+    t.off = off.slice(0, 40);
+  }
   // the owner canceled items themselves (not out of stock): no alarm; if they placed a new order with the same store
   // within 45 min, this one was replaced
   if (p.self) {

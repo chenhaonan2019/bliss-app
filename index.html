@@ -490,7 +490,34 @@ function lastQty(id,before){const c=C();const ds=Object.keys(c).sort().reverse()
 const buyOpts=it=>{const b=(it?.buy||[]).filter(x=>num(x.per)>0);if(b.length)return b;const pk=num(it?.packSize)||1;return pk>1?[{id:'pack',label:`Pack of ${pk}`,per:pk,store:it?.store||''}]:[]};
 const unitOpt=it=>({id:'unit',label:`1 ${it?.unit||'unit'}`,per:1});
 const lineMult=l=>{if(num(l.per)>0)return num(l.per);const it=itemById(l.itemId);if(!it)return 1;if(l.buyId==='unit')return 1;const o=l.buyId&&buyOpts(it).find(x=>x.id===l.buyId);return o?num(o.per):(num(it.packSize)||1)};
-const lineUnits=l=>(num(l.recvQty)??num(l.qty)??0)*lineMult(l);
+// How many of a line should arrive: ordered minus what the store's email said is unavailable (l.off, worked out by applyOff).
+const expQty=l=>l.off?Math.max(0,r2((num(l.qty)||0)-l.off)):num(l.qty);
+const linePaid=l=>{const p=num(l.price)||0,q=num(l.qty);return l.off&&q>0?p*expQty(l)/q:p}; // unavailable items aren't charged
+const lineUnits=l=>(num(l.recvQty)??expQty(l)??0)*lineMult(l);
+/* Unavailable items from the store emails → lower the count to receive on the matching order line.
+   Runs every time orders load, so it works whichever comes first: the email or the order screenshot. */
+const OFF_NOISE=new Set(['each','count','ct','pack','pk','container','the','of','and','with','a','lb','oz','fl','gal','gallon','ea','liter','ml']);
+const offToks=n=>{const cut=/(\.\.\.|…)\s*$/.test(n);const w=(String(n||'').toLowerCase().replace(/['’]/g,'').match(/\d+(?:\.\d+)?%?|[a-z]+/g)||[]).map(x=>/^\d/.test(x)?x:x.replace(/ies$/,'y').replace(/(o|sh|ch|x|ss)es$/,'$1').replace(/([^s])s$/,'$1').replace(/ie$/,'y'));
+  return{w:[...new Set(w.filter(x=>!OFF_NOISE.has(x)&&(!/^\d/.test(x)||x.endsWith('%'))))],n:[...new Set(w.filter(x=>/^\d/.test(x)&&!x.endsWith('%')))],last:cut||String(n).length>=52?w[w.length-1]:null}};
+// 0 = not the same product. One name must contain every word of the other ("Mango" ~ "Fresh Red Mango, Each"), and sizes can't contradict.
+function offScore(a,b){const A=offToks(a),B=offToks(b);if(!A.w.length||!B.w.length)return 0;
+  const has=(x,X,Y)=>Y.w.includes(x)||(x===X.last&&Y.w.some(y=>y.startsWith(x)));
+  const ab=A.w.filter(x=>has(x,A,B)).length,ba=B.w.filter(x=>has(x,B,A)).length;if(ab<A.w.length&&ba<B.w.length)return 0;
+  const cut=A.last||B.last,shared=A.n.filter(x=>B.n.includes(x)).length;if(A.n.length&&B.n.length&&!cut&&shared<Math.min(A.n.length,B.n.length))return 0;
+  return Math.max(ab,ba)/Math.max(A.w.length,B.w.length)+shared*0.2+Math.min(ab,ba)*0.01}
+const offList=t=>Array.isArray(t?.off)?t.off:(t?.canceled||[]).map(x=>{const m=String(x).match(/^(.*?)\s*[×x]\s*(\d+)$/);return m?{name:m[1],qty:+m[2]}:null}).filter(Boolean); // orders from before "off" was saved
+function applyOff(o){if(!o.lines?.length||o.kind==='stockin')return o;const list=offList(o.track);if(!list.length&&!o.lines.some(l=>l.off))return o;
+  const lines=o.lines.map(l=>{const c={...l};delete c.off;return c});const miss=[];
+  for(const u of list){let q=num(u.qty)||0;if(!q)continue;const s=lines.map((l,i)=>({i,v:l.off?0:offScore(u.name,l.name)})).filter(x=>x.v>0).sort((a,b)=>b.v-a.v);
+    // two lines fit equally well: only trust it when exactly one was ordered in that amount
+    let hit=s[0];if(s[1]&&s[0].v-s[1].v<0.05){const same=s.filter(x=>s[0].v-x.v<0.05&&num(lines[x.i].qty)===q);hit=same.length===1?same[0]:null}
+    if(!hit){miss.push(u);continue}lines[hit.i].off=Math.min(q,num(lines[hit.i].qty)||0)}
+  const out={...o,lines,offMiss:miss};
+  // already counted: compare the count with what should have come
+  if(['received','issue'].includes(o.status)&&lines.some(l=>l.off)&&lines.every(l=>l.recvQty!=null)){const df=lines.filter(l=>num(l.recvQty)!==expQty(l)).length;
+    if(!df&&o.diffs){out.diffs=0;if(!o.recvNote)out.status='received'}
+    else if(df&&(o.diffs||o.receivedDate>=addDays(today(),-3))){out.diffs=df;out.status='issue'}}
+  return out}
 const r2=n=>Math.round(n*100)/100;
 // Optional bigger count unit, e.g. coconut water: 1 box = 11 bottles. Staff can count "1 box + 4 bottles".
 const bigOf=it=>it?.big&&num(it.big.per)>1&&String(it.big.label||'').trim()?it.big:null;
@@ -525,7 +552,7 @@ function itemUnitCost(it){if(!it)return null;const rows=unitCostRows(it);const U
 function unitCostRows(it){return Object.values(D.orders).flatMap(o=>(o.lines||[]).filter(l=>l.itemId===it.id&&num(l.price)>0&&num(l.qty)>0).map(l=>({d:o.receivedDate||o.date||'',p:num(l.price)*orderFactor(o),u:num(l.qty)*lineMult(l),store:o.store}))).sort((a,b)=>b.d.localeCompare(a.d)).slice(0,5)}
 // Delivery cost: an order's actual fee + tip if entered, else the store's usual delivery % (Settings in Orders).
 const delivPct=store=>0; // per-store delivery % turned off for now; the fee typed on each order still counts
-const orderSub=o=>(o.lines||[]).reduce((a,l)=>a+(num(l.price)||0),0);
+const orderSub=o=>(o.lines||[]).reduce((a,l)=>a+linePaid(l),0);
 const orderFee=o=>{const sub=orderSub(o);if(num(o.fee)!=null)return num(o.fee);if(num(o.feePct)!=null)return sub*num(o.feePct)/100;return sub*delivPct(o.store)/100};
 const orderFactor=o=>{const sub=orderSub(o);return sub>0?1+orderFee(o)/sub:1};
 // what the order actually cost: the store email's total (tax + fees included) when we have it, else item prices + delivery fee
@@ -2021,15 +2048,17 @@ function resolveBlock(o){if(o.status!=='issue')return'';
 function orderViewSheet(id){openSheet({live:true,title:()=>{const o=D.orders[id];return `${esc(o?.store||'')} ${L('order','订单')}`},body:()=>{const o=D.orders[id];if(!o)return'';
   return `${o.track?trkCard(o,'none')+`<div class="card stack" style="gap:6px"><div class="eyebrow">${L('Updates from the store emails','商家邮件更新')}</div>${[...(o.track.events||[])].reverse().map(e=>`<div class="row" style="align-items:flex-start;gap:8px"><span class="tiny muted" style="width:86px;flex:none">${fmtDT(e.at)}</span><div class="small grow">${esc(e.text||e.stage)}</div></div>`).join('')}</div>`:''}<div class="row wrapr">${o.status==='received'?chip('ok',L('Received','已到货')):o.status==='issue'?(o.issueSeen?chip('ok',o.diffs?L('Count mismatch · resolved','数量不对 · 已解决'):L('Problem · resolved','有问题 · 已解决'))+(o.resolvedBy?`<span class="tiny muted">${esc(o.resolvedBy)}${o.resolvedAt?' · '+fmtDT(o.resolvedAt):''}</span>`:''):chip('bad',o.diffs?'Count mismatch':'Problem reported')):chip('info',L('Ordered','已下单'))}<span class="small muted">${L('Ordered','下单')} ${fmtD(o.date)} · ${L('due','预计')} ${o.expected?fmtD(o.expected):'—'}${o.window?' '+esc(o.window):''}</span></div>
   ${mode()==='mgr'&&o.src==='email'&&!(o.lines||[]).length&&o.status!=='canceled'&&o.status!=='merged'?`<div class="hint warn stack" style="gap:8px"><span>${L('This order came from the store email, which does not list every item or price. Upload the order screenshot so staff can count it.','这个订单来自商家邮件，邮件里没有完整商品和价格。请上传订单截图，员工才能核对数量。')}</span><button class="btn sm pri" data-act="orderShotFor" data-store="${esc(o.store||'')}">${ic('cam')} ${L('Upload order screenshot','上传订单截图')}</button></div>`:''}
+  ${mode()==='mgr'&&o.offMiss?.length?`<div class="hint warn small">${L("The store's email says these are unavailable, but they couldn't be matched to one item on this order, so the count was not changed",'商家邮件说这些缺货，但没能对上订单里的某一样商品，所以数量没有自动改')}: <b>${o.offMiss.map(u=>`${esc(u.name)} ×${u.qty}`).join(', ')}</b></div>`:''}
   ${o.diffs&&mode()==='mgr'?`<div class="hint warn"><b>${o.diffs} item${o.diffs>1?'s':''} did not match the order.</b> Check the photos, then contact the store if something is missing.</div>`:''}
-  ${!(o.lines||[]).length?'':mode()!=='mgr'?`<div class="card flush list">${(o.lines||[]).map(l=>`<div class="li"><div class="grow t">${esc(l.name)}</div>${l.recvQty!=null?`<b>${l.recvQty}</b>`:''}</div>`).join('')}</div>`:`<div class="card flush list"><div class="li" style="min-height:0;padding-block:8px;background:var(--sunk)"><span class="eyebrow grow">Item</span><span class="eyebrow" style="width:64px;text-align:right">Ordered</span><span class="eyebrow" style="width:64px;text-align:right">Counted</span></div>${(o.lines||[]).map(l=>{const it=itemById(l.itemId);const df=l.recvQty!=null&&num(l.recvQty)!==num(l.qty);const dv=l.recvQty!=null?num(l.recvQty)-num(l.qty):0;return `<div class="li" style="${df?'background:var(--bad-bg)':''}"><div class="grow"><div class="t">${esc(l.name)}</div><div class="tiny muted">${it?'→ '+esc(it.name):'not counted in stock'}${l.price!=null?' · $'+l.price:''}</div></div><b style="width:64px;text-align:right">${l.qty}</b><div style="width:64px;text-align:right">${l.recvQty==null?'—':`<b style="${df?'color:var(--bad)':''}">${l.recvQty}</b>${df?`<div class="tiny" style="color:var(--bad)">${dv>0?'+':''}${dv}</div>`:''}`}</div></div>`}).join('')}</div>`}
+  ${!(o.lines||[]).length?'':mode()!=='mgr'?`<div class="card flush list">${(o.lines||[]).map(l=>`<div class="li"><div class="grow"><div class="t">${esc(l.name)}</div>${offNote(l)}</div>${l.recvQty!=null?`<b>${l.recvQty}</b>`:''}</div>`).join('')}</div>`:`<div class="card flush list"><div class="li" style="min-height:0;padding-block:8px;background:var(--sunk)"><span class="eyebrow grow">Item</span><span class="eyebrow" style="width:64px;text-align:right">Ordered</span><span class="eyebrow" style="width:64px;text-align:right">Counted</span></div>${(o.lines||[]).map(l=>{const it=itemById(l.itemId);const df=l.recvQty!=null&&num(l.recvQty)!==expQty(l);const dv=l.recvQty!=null?r2(num(l.recvQty)-expQty(l)):0;return `<div class="li" style="${df?'background:var(--bad-bg)':''}"><div class="grow"><div class="t">${esc(l.name)}</div><div class="tiny muted">${it?'→ '+esc(it.name):'not counted in stock'}${l.price!=null?' · $'+l.price:''}</div>${offNote(l)}</div><b style="width:64px;text-align:right">${l.off?`<s class="muted" style="font-weight:400">${l.qty}</s> ${expQty(l)}`:l.qty}</b><div style="width:64px;text-align:right">${l.recvQty==null?'—':`<b style="${df?'color:var(--bad)':''}">${l.recvQty}</b>${df?`<div class="tiny" style="color:var(--bad)">${dv>0?'+':''}${dv}</div>`:''}`}</div></div>`}).join('')}</div>`}
   ${o.recvPhotos?.length?`<div class="stack"><div class="eyebrow">${L('Delivery photos','收货照片')} · ${esc(empName(o.receivedBy))} · ${fmtDT(o.receivedAt)}</div><div class="thumbs">${o.recvPhotos.map(p=>`<img src="${BLOB}${esc(p)}" alt="" data-act="viewPh" data-pid="${esc(p)}" data-cap="">`).join('')}</div>${o.recvNote?`<div class="hint ${o.status==='issue'&&!o.issueSeen?'warn':''}">${esc(o.recvNote)}</div>`:''}</div>`:''}
   ${(()=>{if(!isMgr||mode()!=='mgr')return'';/* order screenshots: managers and owners only, never the staff receiving it */const sh=o.screenshots?.length?o.screenshots:o.screenshot?[o.screenshot]:[];return sh.length?`<div class="stack"><div class="eyebrow">Order screenshots (${sh.length})</div><div class="thumbs">${sh.map(x=>`<img src="${BLOB}${esc(x)}" alt="" data-act="viewPh" data-pid="${esc(x)}" data-cap="" style="aspect-ratio:3/4">`).join('')}</div></div>`:''})()}${resolveBlock(o)}`},
   foot:()=>{const o=D.orders[id];return `${mode()==='mgr'&&o?.status==='ordered'?`<select class="btn" style="flex:1.2" aria-label="Location" data-act="orderLoc" data-id="${id}">${LOCS().map(l=>`<option value="${l.id}" ${(o.loc||'wh')===l.id?'selected':''}>${esc(l.name)}</option>`).join('')}</select>`:''}${mode()==='mgr'?`<button class="btn bad" data-act="orderDel" data-id="${id}">${L('Delete','删除')}</button>`:''}${o?.status==='issue'&&mode()==='mgr'?(!o.issueSeen?(SH?.resolving?`<button class="btn" data-act="resolveCancel">${L('Cancel','取消')}</button><button class="btn pri" data-act="orderSeen" data-id="${id}">✅ ${L('Save as resolved','保存为已解决')}</button>`:`<button class="btn pri" data-act="resolveStart">✅ ${L('Mark resolved','标记已解决')}</button>`):`<button class="btn" data-act="orderUnresolve" data-id="${id}">${L('Reopen problem','重新标记有问题')}</button>`):''}${o?.status==='ordered'?`<button class="btn pri" data-act="receive" data-id="${id}">${L('Receive delivery','收货')}</button>`:''}`}})}
 let SH_RECV=null;
+const offNote=l=>l.off?`<div class="tiny" style="color:var(--warn)">${expQty(l)>0?L(`Store: ${l.off} unavailable, won't come`,`商家缺货：有 ${l.off} 个不会送来`):L("Store: unavailable, won't come",'商家缺货：这样不会送来')}</div>`:'';
 function receiveSheet(id){const o=D.orders[id];if(!o)return;SH_RECV={id,photos:[],busy:false};
   openSheet({title:()=>L('Receive delivery','收货'),body:()=>`<div class="small muted">${esc(o.store)} · ${L('ordered','下单')} ${fmtD(o.date)}. Count every item that arrived and type the number you counted. Enter 0 if an item did not come. Then take photos.</div>
-   <div class="card stack">${(o.lines||[]).map((l,i)=>`<div class="row"><label for="rq${i}" class="grow"><div style="font-weight:600">${esc(l.name)}</div><div class="tiny muted">How many arrived?</div></label><input class="in" style="width:84px;text-align:right" type="number" inputmode="decimal" step="any" min="0" id="rq${i}" placeholder="count"></div>`).join('')}</div>
+   <div class="card stack">${(o.lines||[]).map((l,i)=>`<div class="row"><label for="rq${i}" class="grow"><div style="font-weight:600">${esc(l.name)}</div><div class="tiny muted">How many arrived?</div>${offNote(l)}</label><input class="in" style="width:84px;text-align:right" type="number" inputmode="decimal" step="any" min="0" id="rq${i}" placeholder="count"${l.off&&expQty(l)===0?' value="0"':''}></div>`).join('')}</div>
    <div id="r_err"></div>
    <div class="card stack"><div class="eyebrow">${L('Photos (at least 1)','照片（至少 1 张）')}</div><div class="thumbs">${SH_RECV.photos.map(p=>`<img src="${BLOB}${esc(p)}" alt="">`).join('')}</div>
     <label class="btn">${ic('cam')} ${SH_RECV.busy?L('Uploading…','上传中…'):L('Add photos','添加照片')}<input type="file" accept="image/*" multiple data-up="recv" hidden></label></div>
@@ -2037,8 +2066,8 @@ function receiveSheet(id){const o=D.orders[id];if(!o)return;SH_RECV={id,photos:[
    foot:()=>`<button class="btn pri big" data-act="receiveSave">${L('Confirm received','确认收货')}</button>`})}
 async function receiveSave(){const st=SH_RECV,o=D.orders[st.id];if(!st.photos.length){toast(L('Add at least one photo','请至少拍一张照片'));return}
   const blank=(o.lines||[]).filter((l,i)=>num($('#rq'+i)?.value)==null);if(blank.length){$('#r_err').innerHTML=`<div class="hint warn">Enter a count for every item (${blank.length} left). Type 0 if it did not arrive.</div>`;return}
-  const lines=(o.lines||[]).map((l,i)=>({...l,recvQty:num($('#rq'+i).value)}));const note=$('#r_note').value.trim();const diffs=lines.filter(l=>num(l.recvQty)!==num(l.qty)).length;
-  const body={...o,lines,diffs,status:diffs||note?'issue':'received',receivedAt:new Date().toISOString(),receivedDate:bizDate(),receivedBy:actor()||'manager',recvPhotos:st.photos,recvNote:note,issueSeen:false};delete body.id;
+  const lines=(o.lines||[]).map((l,i)=>({...l,recvQty:num($('#rq'+i).value)}));const note=$('#r_note').value.trim();const diffs=lines.filter(l=>num(l.recvQty)!==expQty(l)).length;
+  const body={...o,lines,diffs,status:diffs||note?'issue':'received',receivedAt:new Date().toISOString(),receivedDate:bizDate(),receivedBy:actor()||'manager',recvPhotos:st.photos,recvNote:note,issueSeen:false};delete body.id;delete body.offMiss;
   if(await W(A.db.doc('orders/'+st.id).set(body))){toast(diffs?'Saved. Your count was sent to the manager to check.':'Delivery received');SH_RECV=null;closeSheet()}}
 
 let RQ=null;
@@ -3191,7 +3220,7 @@ async function boot(){
   subscribe(db.collection('batches').where('madeDate','>=',addDays(today(),-40)),s=>{D.batches=mapDocs(s)});
   subscribe(db.collection('links'),s=>{D.links=mapDocs(s)});
   subscribe(db.collection('counts').orderBy('date','desc').limit(120),s=>{D.counts=mapDocs(s)});
-  subscribe(db.collection('orders').orderBy('createdAt','desc').limit(150),s=>{D.orders=mapDocs(s)});
+  subscribe(db.collection('orders').orderBy('createdAt','desc').limit(150),s=>{D.orders=mapDocs(s);for(const k in D.orders)D.orders[k]=applyOff(D.orders[k])});
   subscribe(db.collection('photoLogs').orderBy('date','desc').limit(300),s=>{D.photos=mapDocs(s)});
   const from=addDays(today(),-100);
   subscribe(db.collection('shifts').where('date','>=',from),s=>{D.shifts=mapDocs(s)});
